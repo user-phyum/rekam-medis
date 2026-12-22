@@ -119,6 +119,7 @@ dialog.gbr{width:min(860px,calc(100vw - 20px));padding:14px}dialog img,dialog vi
 <main class="lebar">
 <p class="spanduk tak-cetak" id="contoh" hidden style="margin:0 0 14px">Mode contoh. Datanya karangan dan yang Anda isi akan hilang saat halaman ditutup. Pasang lewat Apps Script supaya tersimpan ke spreadsheet.</p>
 <div id="orang"></div>
+<div id="sambung" style="margin-top:8px" hidden></div>
 <div id="isi" style="margin-top:14px"></div>
 </main>
 <div class="pesan" id="pesan" role="status" hidden></div>
@@ -594,12 +595,101 @@ function analisisGabungan(o, cat, sekarang) { // pola dari beberapa catatan seka
   return out;
 }
 
+/* ===== MEMBACA HASIL EDIT DI SPREADSHEET =====
+   Tiap baris dikirim server sebagai [baris, Tanggal, Jam, Nama, Lahir, JK, Jenis, Hasil, Angka1, Angka2, Catatan, Foto, ID, ID Profil, JSON].
+   JSON adalah keadaan terakhir yang dikenal aplikasi; bila kolom yang terlihat berbeda, kolom itulah yang dipakai. */
+const rapi = s => String(s == null ? '' : s).trim().replace(/\s+/g, ' '), sama = (a, b) => rapi(a).toLowerCase() === rapi(b).toLowerCase();
+function bacaAngka(t, f) {
+  t = String(t == null ? '' : t).trim().replace(/\s/g, ''); if (!t) return null;
+  if (f.bulat && /^\d{1,3}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, '');
+  t = t.replace(',', '.'); return /^\d+(\.\d+)?$/.test(t) ? +t : NaN;
+}
+function bacaTanggal(s) {
+  s = rapi(s); let m = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/), y, b, d;
+  if (m) [, y, b, d] = m.map(Number); else { m = s.match(/^(\d{1,2})[-/. ](\d{1,2})[-/. ](\d{4})/); if (!m) return ''; [, d, b, y] = m.map(Number); if (b > 12) [d, b] = [b, d]; }
+  const x = new Date(y, b - 1, d); return x.getFullYear() === y && x.getMonth() === b - 1 && x.getDate() === d ? tglStr(x) : '';
+}
+function bacaJam(s) {
+  const m = rapi(s).match(/^(\d{1,2})[:.](\d{2})(?:[:.]\d{2})?\s*(am|pm)?$/i); if (!m) return '';
+  let j = +m[1]; if (m[3]) j = j % 12 + (/pm/i.test(m[3]) ? 12 : 0); return j < 24 && +m[2] < 60 ? String(j).padStart(2, '0') + ':' + m[2] : '';
+}
+// "Lunak dan mulus, Cokelat, Sedang" -> isian formulir. Mengembalikan {v} atau {galat}
+function bacaHasil(j, teks, lama, u) {
+  const isi = JENIS[j].isi, v = {}; teks = rapi(teks); let m;
+  if (j === 'td') { m = teks.match(/^(\d{2,3})\s*[/\\-]\s*(\d{2,3})\s*(mmhg)?$/i); return m ? { v: { s: +m[1], d: +m[2] } } : { galat: 'tulis tensi seperti 120/80 mmHg' }; }
+  if (j === 'lain') { const i = teks.indexOf(':'); if (i < 1) return { galat: 'tulis seperti "Lama tidur: 8 jam"' }; const r = teks.slice(i + 1).trim(); m = r.match(/^([\d.,/]+)\s+(.+)$/); v.nama = teks.slice(0, i).trim(); v.nilai = m ? m[1] : r; if (m) v.unit = m[2]; return { v }; }
+  if (j === 'obat') { const i = teks.indexOf(', '); v.nama = i < 0 ? teks : teks.slice(0, i); if (i >= 0) v.dosis = teks.slice(i + 2); if (lama.st) v.st = lama.st; return { v }; }
+  isi.forEach(f => (f.opsi || []).forEach(a => { if (a[1].includes(', ')) { const i = teks.toLowerCase().indexOf(a[1].toLowerCase()); if (i >= 0) teks = teks.slice(0, i) + a[1].replace(', ', '\u0001') + teks.slice(i + a[1].length); } }));
+  let tk = teks ? teks.split(/,\s+/).map(x => x.replace('\u0001', ', ')) : [];
+  isi.filter(f => f.t === 'pil').forEach(f => {
+    if (f.jika && !f.jika(v, u)) return; const dapat = [];
+    f.opsi.forEach(a => { if (!f.multi && dapat.length) return; const i = tk.findIndex(x => sama(x, a[1])); if (i >= 0) { dapat.push(a[0]); tk.splice(i, 1); } });
+    if (dapat.length) v[f.k] = f.multi ? dapat : dapat[0]; else if (f.kosong && Array.isArray(lama[f.k]) && lama[f.k][0] === f.kosong) v[f.k] = lama[f.k];
+  });
+  isi.filter(f => f.t === 'num').forEach(f => {
+    if (f.jika && !f.jika(v, u)) return;
+    const i = tk.findIndex(x => { const q = x.match(/^([\d.,]+)\s*(.*)$/); return q && (!q[2] || sama(q[2].replace(/\s*\/\s*/g, '/'), f.unit) || (f.unit === '°C' && /^[°º]?\s*c$/i.test(q[2]))) && !isNaN(bacaAngka(q[1], f)); });
+    if (i >= 0) { v[f.k] = bacaAngka(tk[i].match(/^[\d.,]+/)[0], f); tk.splice(i, 1); }
+  });
+  const bebas = isi.find(f => f.t === 'teks' && (!f.jika || f.jika(v, u)));
+  if (tk.length) { if (!bebas) return { galat: `"${tk[0]}" tidak dikenali` }; v[bebas.k] = tk.join(', ').slice(0, 200); }
+  return { v };
+}
+function cekLengkap(j, v, u) {
+  for (const f of JENIS[j].isi) {
+    if (f.jika && !f.jika(v, u)) { delete v[f.k]; continue; }
+    const x = v[f.k], ada = !(x === undefined || x === null || x === '' || (Array.isArray(x) && !x.length));
+    if (!ada) { if (!f.opt) return `${f.label.replace('?', '').toLowerCase()} belum ada`; continue; }
+    if (f.t === 'num' && !(x >= f.min && x <= f.max)) return `${f.label.toLowerCase()} harus antara ${fmt(f.min)} dan ${fmt(f.max)} ${f.unit}`;
+  }
+  return j === 'td' && v.s <= v.d ? 'angka atas harus lebih besar dari angka bawah' : '';
+}
+const wajar = id => /^[a-z0-9]{8,40}$/.test(id);
+function olahBaris(baris, profil) { // -> {catatan, masalah, ubah}
+  const catatan = [], masalah = [], ubah = [], pakai = new Set();
+  baris.forEach(B => {
+    const [no, tgl, jam, nama, lahir, jk, jenisT, hasil, a1, a2, cat, foto, id, pid, json] = B;
+    let L = null; try { L = JSON.parse(json); } catch (e) { /* baris diketik manual */ }
+    if (L && (!L.v || !L.waktu)) L = null;
+    const ganda = pakai.has(id), idP = id && !ganda && wajar(id) ? id : ''; if (idP) pakai.add(idP);
+    const gagal = p => { masalah.push({ no, nama, pesan: p }); if (L && idP && profil.some(p2 => p2.id === L.pid)) catatan.push(bersih(L, idP)); };
+    // Orang: ikut ID Profil, kecuali kolom Nama diganti ke orang lain
+    let o = profil.find(p => p.id === (pid || (L && L.pid)));
+    if (!o || (L && L.nama !== undefined && !sama(nama, L.nama) && !sama(nama, o.nama))) { const c = profil.filter(p => sama(p.nama, nama)); if (c.length !== 1) return gagal(c.length ? `ada lebih dari satu orang bernama "${rapi(nama)}"` : `nama "${rapi(nama)}" tidak ada di tab PROFIL`); o = c[0]; }
+    const T = bacaTanggal(tgl), W = bacaJam(jam); if (!T) return gagal('tanggal tidak terbaca, contoh 2026-12-22'); if (!W) return gagal('jam tidak terbaca, contoh 08:30');
+    const waktu = T + 'T' + W; if (tMs(waktu) > Date.now() + 36e5) return gagal('waktunya belum terjadi');
+    const j = L && JENIS[L.jenis] && sama(jenisT, namaJenis(L.jenis)) ? L.jenis : Object.keys(JENIS).find(k => sama(JENIS[k].nama, jenisT)); if (!j) return gagal(`jenis catatan "${rapi(jenisT)}" tidak dikenali`);
+    const u = umur(o.lahir, waktu), dasar = L && L.jenis === j ? L.v : null; let v = dasar ? JSON.parse(JSON.stringify(dasar)) : {};
+    const bedaHasil = dasar ? rapi(hasil) !== rapi(hasilTeks({ jenis: j, v: dasar })) : !!rapi(hasil), aLama = dasar ? angkaUtama({ jenis: j, v: dasar }).map(x => x[0]) : [], angka = [a1, a2], bedaA = angka.map((x, i) => dasar ? rapi(x) !== rapi(aLama[i]) : rapi(x) !== ''), num = JENIS[j].isi.filter(f => f.t === 'num');
+    let galatH = '';
+    if (bedaHasil) { const r = bacaHasil(j, hasil, dasar || {}, u); if (r.v) v = r.v; else if (dasar || !bedaA.some(Boolean)) return gagal('kolom Hasil: ' + r.galat); }
+    const boleh = num.filter(f => !f.jika || f.jika(v, u)), ada = num.filter(f => dasar && typeof dasar[f.k] === 'number');
+    for (let i = 0; i < 2; i++) if (bedaA[i]) {
+      const f = ada[i] || boleh[i]; if (!f) { galatH = `Angka ${i + 1} tidak dipakai untuk ${namaJenis(j).toLowerCase()}`; break; }
+      if (rapi(angka[i]) === '') { if (!bedaHasil) delete v[f.k]; continue; }
+      const x = bacaAngka(angka[i], f); if (isNaN(x)) { galatH = `Angka ${i + 1} bukan angka`; break; } v[f.k] = f.bulat ? Math.round(x) : x;
+    }
+    galatH = galatH || cekLengkap(j, v, u); if (galatH) return gagal(galatH);
+    const r = { id: idP || idBaru(), pid: o.id, jenis: j, waktu, v, catatan: rapi(cat) === rapi(L && L.catatan) && L ? L.catatan || '' : String(cat).trim().slice(0, 1000), foto: L && !ganda && rapi(foto) ? L.foto || [] : [] };
+    catatan.push(r);
+    const beda = !L || !idP || L.id !== idP || JSON.stringify(bersih(L, idP)) !== JSON.stringify(r) || bedaHasil || bedaA.some(Boolean) || !sama(nama, o.nama) || bacaTanggal(lahir) !== o.lahir || !sama(jk, o.jk === 'L' ? 'Laki-laki' : 'Perempuan');
+    if (beda) ubah.push({ baris: no, lama: B, catatan: r });
+  });
+  return { catatan, masalah, ubah };
+}
+const bersih = (L, id) => ({ id, pid: L.pid, jenis: L.jenis, waktu: L.waktu, v: L.v, catatan: L.catatan || '', foto: L.foto || [] });
+
 /* ===== PENYIMPANAN: Apps Script, URL Web App, atau mode contoh ===== */
 const DI_GAS = typeof google !== 'undefined' && google.script && google.script.run;
 const CONTOH = !DI_GAS && !API_URL;
 const ingat = { baca: k => { try { return localStorage.getItem('ck_' + k); } catch (e) { return null; } }, tulis: (k, x) => { try { x === null ? localStorage.removeItem('ck_' + k) : localStorage.setItem('ck_' + k, x); } catch (e) { /* penyimpanan diblokir */ } } };
 let pin = ingat.baca('pin') || '';
+let tulisKe = 0; // bertambah tiap ada penyimpanan, supaya jawaban lama tidak menimpa data baru
 async function kirim(aksi, isi) {
+  const nulis = !['muat', 'foto'].includes(aksi); if (nulis) tulisKe++;
+  try { return await kirim_(aksi, isi); } finally { if (nulis) tulisKe++; }
+}
+async function kirim_(aksi, isi) {
   if (CONTOH) return contohApi(aksi, isi || {});
   const badan = JSON.stringify(Object.assign({ aksi, pin }, isi));
   let teks;
@@ -683,11 +773,6 @@ async function tunggu(btn, fn, gagal) {
 }
 
 /* ===== TAB CATAT ===== */
-function bacaAngka(t, f) {
-  t = String(t || '').trim().replace(/\s/g, ''); if (!t) return null;
-  if (f.bulat && /^\d{1,3}(\.\d{3})+$/.test(t)) t = t.replace(/\./g, '');
-  t = t.replace(',', '.'); return /^\d+(\.\d+)?$/.test(t) ? +t : NaN;
-}
 const isian = () => { const F = S.form, u = umur(orang().lahir, F.waktu || kini()); return F.jenis ? JENIS[F.jenis].isi.filter(f => !f.jika || f.jika(F.v, u)) : []; };
 function cekIsian() { // -> {v, galat:{k:pesan}, umum}
   const F = S.form, v = {}, galat = {}, o = orang(), w = F.waktu || kini(); let umum = '';
@@ -752,12 +837,16 @@ function gbrPratinjau() { // hasil langsung terlihat sebelum disimpan
   const beda = l && Math.abs(l.v.n - c.v.n) / l.v.n > 0.2 ? `<p class="galat" style="margin:0 0 8px">Berbeda jauh dari catatan sebelumnya (${fmt(l.v.n, 2)}). Pastikan angkanya benar.</p>` : '';
   el.innerHTML = x.tk === 'info' && !beda ? '' : kotakHasil(x, beda);
 }
+function buatRingkas(r, o, semua) {
+  const x = nilai(r, o, semua), a = angkaUtama(r);
+  return { jenis: namaJenis(r.jenis), hasil: hasilTeks(r), usia: umur(o.lahir, r.waktu).teks, angka1: a[0] && a[0][0], angka2: a[1] && a[1][0], satuan: a[0] ? a[0][1] : '', status: `${TINGKAT[x.tk][0]}: ${x.label}`, pesan: [x.pesan, x.saran].filter(Boolean).join(' ') };
+}
 async function simpanCatatan(btn) {
   const F = S.form, c = cekIsian(); F.coba = true;
   if (Object.keys(c.galat).length || c.umum) { gbrPratinjau(); const g = [...document.querySelectorAll('#f-catat .galat')].find(x => !x.hidden); if (g) g.closest('.kolom').scrollIntoView({ block: 'center', behavior: 'smooth' }); return; }
   F.idBaru = F.idBaru || idBaru();
-  const r = { id: F.edit || F.idBaru, pid: S.pid, jenis: F.jenis, waktu: c.w, v: c.v, catatan: F.catatan.trim(), foto: F.foto.filter(f => f.id).map(f => f.id) }, o = orang(), x = nilai(r, o, catatanDari(S.pid)), a = angkaUtama(r);
-  const ringkas = { jenis: namaJenis(r.jenis), hasil: hasilTeks(r), usia: umur(o.lahir, r.waktu).teks, angka1: a[0] && a[0][0], angka2: a[1] && a[1][0], satuan: a[0] ? a[0][1] : '', status: `${TINGKAT[x.tk][0]}: ${x.label}`, pesan: [x.pesan, x.saran].filter(Boolean).join(' ') };
+  const r = { id: F.edit || F.idBaru, pid: S.pid, jenis: F.jenis, waktu: c.w, v: c.v, catatan: F.catatan.trim(), foto: F.foto.filter(f => f.id).map(f => f.id) }, o = orang(), x = nilai(r, o, catatanDari(S.pid));
+  const ringkas = buatRingkas(r, o, catatanDari(S.pid));
   await tunggu(btn, async () => {
     const b = await kirim('simpanCatatan', { catatan: r, ringkas, fotoBaru: F.foto.filter(f => f.b64).map(f => f.b64) });
     S.catatan = S.catatan.filter(y => y.id !== b.id).concat(b); S.form = formBaru(); S.form.selesai = b; gambar(); scrollTo({ top: 0, behavior: 'smooth' });
@@ -925,15 +1014,51 @@ function unduhCsv() {
 function gambar() {
   if (!S.profil.length && !S.ubahOrang) S.ubahOrang = { nama: '', lahir: '', jk: '' };
   if (!orang() && S.profil.length) S.pid = (S.profil.find(p => p.id === ingat.baca('orang')) || S.profil[0]).id;
-  gbrOrang(); const kosong = !S.profil.length; $('nav').hidden = kosong; $('#isi').hidden = !!S.ubahOrang;
+  gbrOrang(); gbrSambung(); const kosong = !S.profil.length; $('nav').hidden = kosong; $('#isi').hidden = !!S.ubahOrang;
   document.querySelectorAll('nav button').forEach(b => b.dataset.v === S.tab ? b.setAttribute('aria-current', 'page') : b.removeAttribute('aria-current'));
   if (kosong || S.ubahOrang) return;
   ({ catat: gbrCatat, analisis: gbrAnalisis, riwayat: gbrRiwayat })[S.tab]();
 }
 const pindah = t => { S.tab = t; if (S.form.selesai) S.form = formBaru(); S.ubahOrang = null; gambar(); scrollTo(0, 0); };
+/* Data dari server -> keadaan aplikasi. Baris yang diedit di spreadsheet diterjemahkan, lalu kolom turunannya dirapikan. */
+const sudahKirim = new Set();
+function terapkan(d) {
+  S.profil = d.profil; S.versi = d.versi || ''; S.jam = Date.now(); S.masalah = d.masalahProfil || [];
+  if (!d.baris) { S.catatan = d.catatan; return; }
+  const h2 = olahBaris(d.baris, d.profil); S.catatan = h2.catatan; S.masalah = S.masalah.concat(h2.masalah);
+  const kirimkan = h2.ubah.filter(x => !sudahKirim.has(JSON.stringify(x.lama))).slice(0, 100);
+  if (!kirimkan.length) return;
+  kirimkan.forEach(x => sudahKirim.add(JSON.stringify(x.lama)));
+  kirim('sinkron', { isi: kirimkan.map(x => Object.assign(x, { ringkas: buatRingkas(x.catatan, S.profil.find(p => p.id === x.catatan.pid), catatanDari(x.catatan.pid)) })) }).then(() => setTimeout(cekBaru, 300)).catch(() => kirimkan.forEach(x => sudahKirim.delete(JSON.stringify(x.lama))));
+}
+const potret = () => JSON.stringify([S.profil, S.catatan.slice().sort((a, b) => a.id < b.id ? -1 : 1), S.masalah]);
+let cekT, sedangCek = false;
+const jadwalCek = () => { clearTimeout(cekT); if (!CONTOH && S.versi) cekT = setTimeout(cekBaru, 10000); };
+async function cekBaru(manual) { // cek spreadsheet tiap 10 detik selama halaman terlihat
+  if (CONTOH || !S.versi || sedangCek) return; if (document.hidden) return jadwalCek();
+  sedangCek = true; const awal = tulisKe; let gagal = false;
+  try {
+    const d = await kirim('muat', { format: 2, versi: S.versi });
+    if (awal === tulisKe) { if (d.sama) S.jam = Date.now(); else { const sblm = potret(), edit = S.form.edit, lama = edit && JSON.stringify(S.catatan.find(c => c.id === edit)); terapkan(d); if (potret() !== sblm) { segarkan(); pesan(edit && lama !== JSON.stringify(S.catatan.find(c => c.id === edit)) ? 'Catatan yang sedang Anda ubah baru saja berubah di spreadsheet.' : 'Diperbarui dari spreadsheet.'); } else if (manual === true) pesan('Sudah yang terbaru.'); } if (d.sama && manual === true) pesan('Sudah yang terbaru.'); }
+  } catch (e) { gagal = true; if (manual === true) pesan(e.message); }
+  sedangCek = false; gbrSambung(gagal); jadwalCek();
+}
+document.addEventListener('visibilitychange', () => { if (!document.hidden) cekBaru(); });
+function segarkan() { // perbarui tampilan tanpa mengganggu isian yang sedang diketik
+  if (S.ubahOrang) return; if (!orang()) { S.form = formBaru(); return gambar(); }
+  gbrOrang(); const y = scrollY;
+  if (S.tab === 'analisis') gbrAnalisis(); else if (S.tab === 'riwayat') gbrDaftar();
+  else if (S.form.selesai) { const r = S.catatan.find(c => c.id === S.form.selesai.id); if (r) S.form.selesai = r; else S.form = formBaru(); gbrCatat(); }
+  else { const t = $('.terbaru'); if (t) t.outerHTML = gbrTerbaru(); if (S.form.jenis) gbrPratinjau(); }
+  scrollTo(0, y);
+}
+function gbrSambung(gagal) {
+  const el = $('#sambung'); el.hidden = CONTOH || !S.versi || !S.profil.length; if (el.hidden) return; const d = new Date(S.jam);
+  el.innerHTML = `<div class="baris kecil redup tak-cetak"><span>${gagal ? 'Tidak tersambung, akan dicoba lagi. Data terakhir pukul' : 'Sesuai spreadsheet, pukul'} ${String(d.getHours()).padStart(2, '0')}.${String(d.getMinutes()).padStart(2, '0')}</span><button class="tmb teks" data-a="segar" style="padding:8px 4px">Perbarui</button></div>${(S.masalah || []).length ? `<details class="spanduk tak-cetak" style="margin-top:4px"${el.querySelector('details[open]') ? ' open' : ''}><summary style="color:inherit">${S.masalah.length} baris di spreadsheet perlu diperbaiki</summary><ul style="margin:4px 0 0;padding-left:20px">${S.masalah.slice(0, 30).map(m => `<li>Tab ${m.tab || 'DATA'} baris ${m.no}: ${esc(m.pesan)}.</li>`).join('')}</ul><p style="margin-top:6px">Selama belum diperbaiki, aplikasi memakai isi terakhir yang benar.</p></details>` : ''}`;
+}
 async function muat() {
   $('#orang').innerHTML = '<p class="muat">Memuat catatan…</p>'; $('#isi').hidden = true; $('nav').hidden = true;
-  try { const d = await kirim('muat'); S.profil = d.profil; S.catatan = d.catatan; gambar(); }
+  try { terapkan(await kirim('muat', { format: 2 })); gambar(); jadwalCek(); }
   catch (e) { if (e.kode === 'PIN') return mintaPin(pin ? e.message : ''); $('#orang').innerHTML = `<div class="kartu kosong"><h2>Belum bisa dibuka</h2><p>${esc(e.message)}</p><button class="tmb utama" data-a="muat">Coba lagi</button></div>`; }
 }
 function mintaPin(msg) {
@@ -952,6 +1077,7 @@ document.addEventListener('click', async e => {
   const b = e.target.closest('[data-a]'); if (!b) return; const { a, v, k } = b.dataset, F = S.form;
   if (a === 'tab') pindah(v);
   else if (a === 'muat') muat();
+  else if (a === 'segar') cekBaru(true);
   else if (a === 'jk' || a === 'hamil') { bacaOrang(); const buka = $('#f-orang details').open; S.ubahOrang[a] = a === 'jk' ? v : v === '1'; gbrOrang(); if (buka) $('#f-orang details').open = true; }
   else if (a === 'ubah-orang') { S.ubahOrang = Object.assign({}, orang()); gambar(); }
   else if (a === 'tambah-orang') { S.ubahOrang = { nama: '', lahir: '', jk: '' }; gambar(); $('#o-nama').focus(); }
