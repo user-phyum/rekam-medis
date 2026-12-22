@@ -189,10 +189,10 @@ const fmt = (n, d = 1) => Number(n).toLocaleString('id-ID', { maximumFractionDig
 function umur(lahir, waktu) {
   const a = lahir.split('-').map(Number), w = waktu.split('T')[0].split('-').map(Number);
   let th = w[0] - a[0], bl = w[1] - a[1], hr = w[2] - a[2];
-  if (hr < 0) { bl--; hr += new Date(w[0], w[1] - 1, 0).getDate(); }
+  if (hr < 0) { const akhir = new Date(w[0], w[1] - 1, 0).getDate(); bl--; hr = w[2] + akhir - Math.min(a[2], akhir); }
   if (bl < 0) { th--; bl += 12; }
   const hari = Math.round((Date.UTC(w[0], w[1] - 1, w[2]) - Date.UTC(a[0], a[1] - 1, a[2])) / HARI);
-  const teks = hari < 0 ? 'belum lahir' : th >= 5 ? `${th} tahun` : th >= 1 ? `${th} tahun${bl ? ` ${bl} bulan` : ''}` : bl >= 1 ? `${bl} bulan${hr ? ` ${hr} hari` : ''}` : `${hari} hari`;
+  const teks = hari < 0 ? 'belum lahir' : [th && `${th} tahun`, (th || bl) && `${bl} bulan`, `${hr} hari`].filter(Boolean).join(' ');
   return { hari, bln: hari / 30.4375, blnPenuh: th * 12 + bl, th, teks };
 }
 const kelompok = u => u.bln < 1 ? 'Bayi baru lahir' : u.th < 1 ? 'Bayi' : u.th < 5 ? 'Balita' : u.th < 10 ? 'Anak' : u.th < 18 ? 'Remaja' : u.th < 60 ? 'Dewasa' : 'Lansia';
